@@ -115,3 +115,23 @@ def test_stories_round_trip(tmp_path):
     f.write_text('{"title": "Login flow: v2!", "steps": [{"id": "a", "from": null, "line": 1, "depth": 0}]}')
     (d / "broken.json").write_text("{not json")
     assert [s["title"] for s in list_stories(d)] == ["Login flow: v2!"]
+
+
+def test_self_attr_instance_calls(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "engine.py").write_text(
+        "class Engine:\n"
+        "    def start(self):\n"
+        "        return 1\n"
+    )
+    (tmp_path / "pkg" / "child.py").write_text(
+        "from pkg.engine import Engine\n\n"
+        "class Child:\n"
+        "    def __init__(self):\n"
+        "        self.engine = Engine()\n\n"
+        "    def go(self):\n"
+        "        return self.engine.start()\n"
+    )
+    _, g = build(tmp_path)
+    assert ("pkg.child:Child.go", "calls", "pkg.engine:Engine.start") in edges(g)

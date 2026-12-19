@@ -109,6 +109,37 @@ class _BodyWalker(ast.NodeVisitor):
     def add(self, kind: str, parts: list[str], line: int) -> None:
         self.ex.facts.refs.append(Ref(self.src, kind, tuple(parts), line, self.scope.id))
 
+    def _record_self_attr_assign(self, targets: list[ast.AST], value: ast.AST) -> None:
+        scope = self.scope
+        if not (scope.self_name and scope.class_id):
+            return
+        if not scope.id.rsplit(":", 1)[-1].rsplit(".", 1)[-1].endswith("__init__"):
+            return
+        if not isinstance(value, ast.Call):
+            return
+        parts = dotted(value.func)
+        if parts is None:
+            return
+        for target in targets:
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == scope.self_name
+                and isinstance(target.ctx, ast.Store)
+            ):
+                info = self.ex.facts.classes.get(scope.class_id)
+                if info is not None and target.attr not in info.attrs:
+                    info.attrs[target.attr] = Ref(self.src, "attr_assign", tuple(parts), target.lineno, scope.id)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self._record_self_attr_assign(node.targets, node.value)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None:
+            self._record_self_attr_assign([node.target], node.value)
+            self.visit(node.value)
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self.ex.func(node, self.scope, parent=self.src, class_id=None)
 
@@ -145,10 +176,6 @@ class _BodyWalker(ast.NodeVisitor):
             self.add("ref", parts, node.lineno)
         else:
             self.generic_visit(node)
-
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        if node.value is not None:
-            self.visit(node.value)
 
     def visit_arg(self, node: ast.arg) -> None:
         pass
@@ -570,6 +597,26 @@ class _Resolver:
                 return found
         return None
 
+    def resolve_attr_type(self, class_id: str, attr: str, seen: set[tuple[str, str]] | None = None) -> str | None:
+        seen = seen or set()
+        key = (class_id, attr)
+        if key in seen:
+            return None
+        seen.add(key)
+        info = self.classes.get(class_id)
+        if info is None:
+            return None
+        ref = info.attrs.get(attr)
+        if ref is not None:
+            status, target = self.resolve_ref(ref)
+            if status == "exact" and target and self.nodes.get(target, Node("", "", "", "", "", "", None, 0, 0)).kind == "class":
+                return target
+        for base in self.class_bases(class_id):
+            found = self.resolve_attr_type(base, attr, seen)
+            if found:
+                return found
+        return None
+
     def resolve_ref(self, ref: Ref) -> tuple[str, str | None]:
         parts = list(ref.parts)
         first = parts[0]
@@ -585,6 +632,9 @@ class _Resolver:
                 member = self.class_member(scope.class_id, parts[1])
                 if member:
                     return self.descend(member, parts[2:])
+                attr_type = self.resolve_attr_type(scope.class_id, parts[1])
+                if attr_type:
+                    return self.descend(attr_type, parts[2:])
                 return "self_attr", None
             if first in scope.defs:
                 return self.descend(scope.defs[first], parts[1:])

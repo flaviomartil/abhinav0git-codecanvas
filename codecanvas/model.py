@@ -56,6 +56,7 @@ class ClassInfo:
     id: str
     members: dict[str, str] = field(default_factory=dict)
     bases: list[Ref] = field(default_factory=list)
+    attrs: dict[str, Ref] = field(default_factory=dict)
 
 
 @dataclass
