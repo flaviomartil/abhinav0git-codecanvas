@@ -42,6 +42,57 @@ def dotted(expr: ast.AST) -> list[str] | None:
     return None
 
 
+def _annotation_parts(node: ast.AST) -> list[tuple[str, ...]]:
+    """Dotted class names a parameter annotation may refer to.
+
+    Unwraps Optional/Union/Annotated, ``X | Y`` unions and quoted
+    annotations, dropping ``None``. ``Engine[int]`` yields ``Engine``.
+    """
+    out: list[tuple[str, ...]] = []
+
+    def add(parts: tuple[str, ...]) -> None:
+        if parts and parts[-1] not in ("None", "NoneType") and parts not in out:
+            out.append(parts)
+
+    def visit(expr: ast.AST) -> None:
+        if isinstance(expr, ast.Constant):
+            if isinstance(expr.value, str):
+                try:
+                    parsed = ast.parse(expr.value.strip(), mode="eval")
+                except (SyntaxError, ValueError):
+                    return
+                visit(parsed.body)
+            return
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            visit(expr.left)
+            visit(expr.right)
+            return
+        if isinstance(expr, (ast.Tuple, ast.List)):
+            for elt in expr.elts:
+                visit(elt)
+            return
+        if isinstance(expr, ast.Subscript):
+            base = dotted(expr.value)
+            base_name = base[-1] if base else ""
+            if base_name in ("Optional", "Union"):
+                visit(expr.slice)
+            elif base_name == "Annotated":
+                elts = expr.slice.elts if isinstance(expr.slice, ast.Tuple) else [expr.slice]
+                if elts:
+                    visit(elts[0])
+            elif base:
+                add(tuple(base))
+            else:
+                visit(expr.slice)
+            return
+        parts = dotted(expr)
+        if parts:
+            add(tuple(parts))
+
+    visit(node)
+    return out
+
+
 def _is_main_guard(stmt: ast.If) -> bool:
     test = stmt.test
     if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
@@ -389,6 +440,11 @@ class _FileExtractor:
         if st.args.kwarg:
             params.append(st.args.kwarg)
         fscope.locals.update(p.arg for p in params)
+        for p in st.args.posonlyargs + st.args.args + st.args.kwonlyargs:
+            if p.annotation is not None:
+                candidates = _annotation_parts(p.annotation)
+                if candidates:
+                    fscope.param_types[p.arg] = candidates
         if class_id and parent == class_id and "staticmethod" not in tags:
             positional = st.args.posonlyargs + st.args.args
             if positional:
@@ -570,7 +626,7 @@ class _Resolver:
                 return found
         return None
 
-    def resolve_ref(self, ref: Ref) -> tuple[str, str | None]:
+    def resolve_ref(self, ref: Ref, _allow_param_types: bool = True) -> tuple[str, str | None]:
         parts = list(ref.parts)
         first = parts[0]
         scope = self.scopes.get(ref.scope)
@@ -590,6 +646,21 @@ class _Resolver:
                 return self.descend(scope.defs[first], parts[1:])
             if first in scope.imports:
                 return self.resolve_path(scope.imports[first].split(".") + parts[1:])
+            if _allow_param_types and first in scope.param_types:
+                if len(parts) == 1:
+                    return "local", None
+                saw_class = False
+                ann_scope = scope.parent or scope.id
+                for cand in scope.param_types[first]:
+                    cand_ref = Ref(ref.src, ref.kind, cand, ref.line, ann_scope)
+                    status, target = self.resolve_ref(cand_ref, _allow_param_types=False)
+                    if status != "exact" or target is None or self.nodes[target].kind != "class":
+                        continue
+                    saw_class = True
+                    member = self.class_member(target, parts[1])
+                    if member:
+                        return self.descend(member, parts[2:])
+                return ("unknown", None) if saw_class else ("local", None)
             if first in scope.locals:
                 return "local", None
             if scope.kind == "module":

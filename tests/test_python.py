@@ -103,6 +103,120 @@ def test_syntax_error_keeps_last_good_parse(repo):
     assert any(n["id"] == "samplepkg.helpers:fmt" for n in g["nodes"])
 
 
+def build_files(tmp_path, files):
+    for name, text in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return build(tmp_path)[1]
+
+
+def test_param_type_annotations(tmp_path):
+    g = build_files(
+        tmp_path,
+        {
+            "engine.py": (
+                "class Engine:\n"
+                "    def start(self):\n"
+                "        return 1\n"
+                "\n"
+                "    def stop(self):\n"
+                "        return 2\n"
+                "\n"
+                "\n"
+                "class Base:\n"
+                "    def honk(self):\n"
+                "        return 3\n"
+                "\n"
+                "\n"
+                "class Sub(Base):\n"
+                "    pass\n"
+            ),
+            "main.py": (
+                "import engine\n"
+                "from typing import Optional\n"
+                "from engine import Engine, Sub\n"
+                "\n"
+                "\n"
+                "class Local:\n"
+                "    def ping(self):\n"
+                "        return 0\n"
+                "\n"
+                "\n"
+                "def drive(e: Engine):\n"
+                "    return e.start()\n"
+                "\n"
+                "\n"
+                "def drive_opt(e: Optional[Engine]):\n"
+                "    return e.start()\n"
+                "\n"
+                "\n"
+                "def drive_pipe(e: Engine | None):\n"
+                "    return e.stop()\n"
+                "\n"
+                "\n"
+                "def drive_dotted(e: engine.Engine):\n"
+                "    return e.start()\n"
+                "\n"
+                "\n"
+                "def drive_local(e: Local):\n"
+                "    return e.ping()\n"
+                "\n"
+                "\n"
+                "def drive_inherited(e: Sub):\n"
+                "    return e.honk()\n"
+                "\n"
+                "\n"
+                "class Car:\n"
+                "    def drive(self, e: Engine):\n"
+                "        return e.start()\n"
+            ),
+        },
+    )
+    e = edges(g)
+    expected = {
+        ("main:drive", "calls", "engine:Engine.start"),
+        ("main:drive_opt", "calls", "engine:Engine.start"),
+        ("main:drive_pipe", "calls", "engine:Engine.stop"),
+        ("main:drive_dotted", "calls", "engine:Engine.start"),
+        ("main:drive_local", "calls", "main:Local.ping"),
+        ("main:drive_inherited", "calls", "engine:Base.honk"),
+        ("main:Car.drive", "calls", "engine:Engine.start"),
+    }
+    assert expected <= e
+
+
+def test_param_type_annotations_no_spurious_edge(tmp_path):
+    g = build_files(
+        tmp_path,
+        {
+            "engine.py": "class Engine:\n    def start(self):\n        return 1\n",
+            "main.py": (
+                "from engine import Engine\n"
+                "\n"
+                "\n"
+                "def unknown(e: Unknown):\n"
+                "    return e.start()\n"
+                "\n"
+                "\n"
+                "def builtin(e: int):\n"
+                "    return e.start()\n"
+                "\n"
+                "\n"
+                "def unannotated(e):\n"
+                "    return e.start()\n"
+                "\n"
+                "\n"
+                "def missing_member(e: Engine):\n"
+                "    return e.nope()\n"
+            ),
+        },
+    )
+    e = edges(g)
+    for src in ("main:unknown", "main:builtin", "main:unannotated", "main:missing_member"):
+        assert not any(s == src and t == "engine:Engine.start" for s, _, t in e)
+
+
 def test_stories_round_trip(tmp_path):
     from codecanvas.server import list_stories, story_file
 

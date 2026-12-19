@@ -48,6 +48,7 @@ class Scope:
     class_id: str | None = None
     self_name: str | None = None
     star_imports: list[str] = field(default_factory=list)
+    param_types: dict[str, list[tuple[str, ...]]] = field(default_factory=dict)
 
 
 @dataclass
