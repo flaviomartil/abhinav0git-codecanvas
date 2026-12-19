@@ -72,6 +72,9 @@ Navigation works like Excalidraw:
 - far out, card and file names grow so they stay readable, and the code is drawn as shapes on shared map tiles, so
   pan and zoom cost the same for 50 files or 500
 - drag a frame by its header; positions are saved
+- **Layout** in the toolbar saves the current arrangement as a named profile in `.codecanvas/profiles/<name>.json` (switch,
+  rename, delete, or make one the repo default there); **Re-layout** restores the default profile, falling back to the
+  generated layout. Files added since a profile was saved are placed for you, deleted files are dropped quietly
 - the legend (top left) toggles which connection kinds are drawn; imports are off by default
 - new, changed and deleted files show up live; references to deleted code turn into red dashed "missing" links
 

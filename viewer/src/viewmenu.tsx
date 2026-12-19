@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 
-export function ViewMenu({ onFit, onRelayout, fitLabel }: { onFit: () => void; onRelayout: () => void; fitLabel: string }) {
+export function ViewMenu({
+  onFit,
+  onRelayout,
+  fitLabel,
+  relayoutHint,
+}: {
+  onFit: () => void;
+  onRelayout: () => void;
+  fitLabel: string;
+  relayoutHint?: string;
+}) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -38,7 +48,7 @@ export function ViewMenu({ onFit, onRelayout, fitLabel }: { onFit: () => void; o
           </button>
           <button role="menuitem" onClick={pick(onRelayout)}>
             <span>Re-layout</span>
-            <span className="view-hint">re-arrange all frames</span>
+            <span className="view-hint">{relayoutHint ?? "re-arrange all frames"}</span>
           </button>
         </div>
       )}

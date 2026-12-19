@@ -45,6 +45,7 @@ import { Peek } from "./peek";
 import { OffscreenPointers } from "./pointers";
 import { StepBadges, type Badge } from "./badges";
 import { FlowsMenu } from "./flows";
+import { ProfilesMenu, type LayoutProfile } from "./profiles";
 import { buildFlow, callsInOrder, entryPoints, indexEdges, type Story } from "./story";
 import { TraceDock } from "./TraceDock";
 import { BundlePanel, SidePanel } from "./SidePanel";
@@ -124,6 +125,36 @@ function arrange(mode: Arrange, g: Graph, layout: FrameLayout, hubs: Map<string,
   return arrangeByConnections(sizes, g.nodes, g.edges, hubs);
 }
 
+// Frames from a saved layout or profile over the generated layout: ids that no
+// longer exist are dropped, files added since it was saved are placed next to
+// the frames they link to, and with no usable frames this is the generated layout.
+function positionsForFrames(
+  mode: Arrange,
+  g: Graph,
+  lay: FrameLayout,
+  hubs: Map<string, number>,
+  frames: Record<string, XY> | undefined,
+): Map<string, XY> {
+  const pos = new Map<string, XY>();
+  const moduleIds = new Set(g.nodes.filter((n) => n.kind === "module").map((n) => n.id));
+  for (const id of lay.size.keys()) {
+    const p = frames?.[id];
+    if (p && moduleIds.has(id) && Number.isFinite(p.x) && Number.isFinite(p.y)) pos.set(id, { x: p.x, y: p.y });
+  }
+  const modules = visibleModules(g.nodes, lay);
+  if (pos.size === 0) return arrange(mode, g, lay, hubs);
+  const links = fileLinks(g.nodes, g.edges);
+  const rects = rectsOf(pos, lay);
+  for (const id of modules) {
+    if (pos.has(id)) continue;
+    const s = lay.size.get(id)!;
+    const p = placeNear(id, s.w, s.h, rects, links);
+    pos.set(id, p);
+    rects.set(id, { ...p, ...s });
+  }
+  return pos;
+}
+
 async function fetchJson<T>(url: string): Promise<T> {
   const res = await fetch(url, { cache: "no-store" });
   if (!res.ok) throw new Error(`${url}: ${res.status}`);
@@ -164,6 +195,9 @@ function Canvas() {
   const [recording, setRecording] = useState<string[] | null>(null);
   const [storyName, setStoryName] = useState("");
   const [stories, setStories] = useState<Story[]>([]);
+  const [profiles, setProfiles] = useState<LayoutProfile[]>([]);
+  const profilesRef = useRef<LayoutProfile[]>([]);
+  const [activeProfile, setActiveProfile] = useState<string | null>(null);
   const [dragging, setDragging] = useState<string | null>(null);
   const [detail, setDetail] = useState<Set<string>>(new Set());
   const [shown, setShown] = useState<Set<string>>(new Set());
@@ -298,30 +332,31 @@ function Canvas() {
   );
 
   const loadAll = useCallback(async () => {
-    const [g, saved] = await Promise.all([
+    const [g, saved, profileList] = await Promise.all([
       fetchJson<Graph>("api/graph"),
       fetchJson<SavedLayout>("api/layout").catch((): SavedLayout => ({})),
+      fetchJson<LayoutProfile[]>("api/profiles").catch((): LayoutProfile[] => []),
     ]);
     const { layout: lay, hubs: h } = viewOf(g);
-    const pos = new Map<string, XY>();
+    setProfiles(profileList);
+    profilesRef.current = profileList;
     const usable = saved.version === LAYOUT_VERSION && saved.mode === modeRef.current;
-    const savedFrames = usable ? saved.frames ?? {} : {};
-    const moduleIds = new Set(g.nodes.filter((n) => n.kind === "module").map((n) => n.id));
-    for (const id of lay.size.keys()) if (savedFrames[id] && moduleIds.has(id)) pos.set(id, savedFrames[id]);
-    const modules = visibleModules(g.nodes, lay);
-    const links = fileLinks(g.nodes, g.edges);
-    if (pos.size === 0) {
-      arrange(modeRef.current, g, lay, h).forEach((p, id) => pos.set(id, p));
-    } else {
-      const rects = rectsOf(pos, lay);
-      for (const id of modules) {
-        if (pos.has(id)) continue;
-        const s = lay.size.get(id)!;
-        const p = placeNear(id, s.w, s.h, rects, links);
-        pos.set(id, p);
-        rects.set(id, { ...p, ...s });
+    let frames = usable ? saved.frames ?? {} : {};
+    let fromProfile: string | null = null;
+    if (!usable) {
+      const def = profileList.find((p) => p.default);
+      if (def && def.version === LAYOUT_VERSION) {
+        frames = def.frames ?? {};
+        fromProfile = def.name;
+        if (def.mode === "folders" || def.mode === "connections") {
+          modeRef.current = def.mode;
+          setMode(def.mode);
+          save("cc.arrange.v2", def.mode);
+        }
       }
     }
+    const pos = positionsForFrames(modeRef.current, g, lay, h, frames);
+    setActiveProfile(fromProfile);
     setBusy("");
     setGraph(g);
     setPositions(pos);
@@ -1349,11 +1384,146 @@ function Canvas() {
       modeRef.current = m;
       const placed = arrange(m, graph, layout, hubs);
       setPositions(placed);
+      setActiveProfile(null);
       saveLayout(placed);
       window.setTimeout(() => fitAll(300), 50);
     },
     [graph, layout, hubs, rf, saveLayout],
   );
+
+  const refreshProfiles = useCallback(async () => {
+    try {
+      const list = await fetchJson<LayoutProfile[]>("api/profiles");
+      setProfiles(list);
+      profilesRef.current = list;
+      return list;
+    } catch {
+      return profilesRef.current;
+    }
+  }, []);
+
+  const applyProfileData = useCallback(
+    (profile: LayoutProfile) => {
+      if (!graph || profile.version !== LAYOUT_VERSION) {
+        if (graph) relayout();
+        return;
+      }
+      const targetMode: Arrange =
+        profile.mode === "folders" || profile.mode === "connections" ? profile.mode : modeRef.current;
+      if (targetMode !== modeRef.current) {
+        modeRef.current = targetMode;
+        setMode(targetMode);
+        save("cc.arrange.v2", targetMode);
+      }
+      const placed = positionsForFrames(targetMode, graph, layout, hubs, profile.frames ?? {});
+      setPositions(placed);
+      setActiveProfile(profile.name);
+      saveLayout(placed);
+      window.setTimeout(() => fitAll(300), 50);
+    },
+    [graph, layout, hubs, relayout, saveLayout, fitAll],
+  );
+
+  const applyProfile = useCallback(
+    (name: string) => {
+      fetchJson<LayoutProfile>(`api/profiles/${encodeURIComponent(name)}`)
+        .then(applyProfileData)
+        .catch(() => pushToast({ tone: "error", text: `Could not load layout "${name}".` }));
+    },
+    [applyProfileData, pushToast],
+  );
+
+  // Re-layout restores the repo default profile when there is one, and falls
+  // back to the generated layout otherwise (or when the profile is stale).
+  const resetLayout = useCallback(async () => {
+    const list = await refreshProfiles();
+    const def = list.find((p) => p.default);
+    if (!def) {
+      relayout();
+      return;
+    }
+    try {
+      applyProfileData(await fetchJson<LayoutProfile>(`api/profiles/${encodeURIComponent(def.name)}`));
+    } catch {
+      applyProfileData(def);
+    }
+  }, [applyProfileData, refreshProfiles, relayout]);
+
+  const saveProfileAs = useCallback(
+    (name: string) => {
+      const frames = Object.fromEntries(
+        [...positionsRef.current].map(([id, p]) => [id, { x: Math.round(p.x), y: Math.round(p.y) }]),
+      );
+      const body: LayoutProfile = { name, version: LAYOUT_VERSION, mode: modeRef.current, frames };
+      fetch(`api/profiles/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) })
+        .then(async (r) => {
+          if (!r.ok) throw new Error(String(r.status));
+          await refreshProfiles();
+          setActiveProfile(name);
+          pushToast({ tone: "change", text: `Saved layout "${name}" to .codecanvas/profiles` });
+        })
+        .catch(() => pushToast({ tone: "error", text: "Could not save the layout." }));
+    },
+    [pushToast, refreshProfiles],
+  );
+
+  const renameProfile = useCallback(
+    (oldName: string, newName: string) => {
+      fetch(`api/profiles/${encodeURIComponent(oldName)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name: newName }),
+      })
+        .then(async (r) => {
+          if (!r.ok) throw new Error(String(r.status));
+          await refreshProfiles();
+          setActiveProfile((cur) => (cur === oldName ? newName : cur));
+          pushToast({ tone: "change", text: `Renamed layout "${oldName}" to "${newName}".` });
+        })
+        .catch(() => pushToast({ tone: "error", text: `Could not rename "${oldName}". A layout with that name may already exist.` }));
+    },
+    [pushToast, refreshProfiles],
+  );
+
+  const removeProfile = useCallback(
+    (name: string) => {
+      fetch(`api/profiles/${encodeURIComponent(name)}`, { method: "DELETE" })
+        .then(async (r) => {
+          if (!r.ok) throw new Error(String(r.status));
+          await refreshProfiles();
+          setActiveProfile((cur) => (cur === name ? null : cur));
+          pushToast({ tone: "change", text: `Deleted layout "${name}".` });
+        })
+        .catch(() => pushToast({ tone: "error", text: `Could not delete "${name}".` }));
+    },
+    [pushToast, refreshProfiles],
+  );
+
+  const setDefaultProfile = useCallback(
+    (name: string) => {
+      fetch(`api/profiles/${encodeURIComponent(name)}/default`, { method: "POST", body: "{}" })
+        .then(async (r) => {
+          if (!r.ok) throw new Error(String(r.status));
+          await refreshProfiles();
+          pushToast({ tone: "change", text: `"${name}" is now the default layout. Re-layout restores it.` });
+        })
+        .catch(() => pushToast({ tone: "error", text: `Could not set "${name}" as default.` }));
+    },
+    [pushToast, refreshProfiles],
+  );
+
+  const clearDefaultProfile = useCallback(() => {
+    const def = profilesRef.current.find((p) => p.default);
+    if (!def) return;
+    fetch(`api/profiles/${encodeURIComponent(def.name)}/default`, { method: "DELETE" })
+      .then(async (r) => {
+        if (!r.ok) throw new Error(String(r.status));
+        await refreshProfiles();
+        pushToast({ tone: "change", text: "Cleared the default layout. Re-layout uses the generated layout again." });
+      })
+      .catch(() => pushToast({ tone: "error", text: "Could not clear the default layout." }));
+  }, [pushToast, refreshProfiles]);
+
+  const defaultProfile = profiles.find((p) => p.default) ?? null;
 
   const miniRects = useMemo(() => {
     const ids: string[] = [];
@@ -1503,7 +1673,22 @@ function Canvas() {
           >
             Peek
           </button>
-          <ViewMenu onFit={fit} onRelayout={() => relayout()} fitLabel={story ? "Fit the flow" : "Fit everything"} />
+          <ProfilesMenu
+            profiles={profiles}
+            active={activeProfile}
+            onApply={applyProfile}
+            onSaveAs={saveProfileAs}
+            onRename={renameProfile}
+            onDelete={removeProfile}
+            onSetDefault={setDefaultProfile}
+            onClearDefault={clearDefaultProfile}
+          />
+          <ViewMenu
+            onFit={fit}
+            onRelayout={() => void resetLayout()}
+            fitLabel={story ? "Fit the flow" : "Fit everything"}
+            relayoutHint={defaultProfile ? `restore "${defaultProfile.name}"` : undefined}
+          />
           <select
             className="btn arrange"
             value={mode}
