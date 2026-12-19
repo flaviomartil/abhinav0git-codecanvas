@@ -11,6 +11,8 @@ from ..config import Config
 from ..model import ClassInfo, FileFacts, Node, Ref, Scope
 
 BUILTINS = set(dir(builtins))
+# Synthetic first Ref part for `super(...).attr` refs; see _super_chain.
+SUPER_MARKER = "<super>"
 CONSTANT_RE = re.compile(r"_*[A-Z][A-Z0-9_]*")
 MAX_IMPORT_DEPTH = 12
 MAX_EXTERNAL = 40
@@ -40,6 +42,31 @@ def dotted(expr: ast.AST) -> list[str] | None:
         parts.append(expr.id)
         return parts[::-1]
     return None
+
+
+def _super_chain(expr: ast.AST) -> tuple[ast.Call, str, list[str]] | None:
+    """Match `<super(...)>.<attr>...`, returning (super call, class expr, attrs).
+
+    `dotted` cannot represent a chain rooted at a call, so `super().hello`
+    needs its own encoding: `<super>`, the dotted class argument ("" for
+    zero-arg `super()`), then the attribute chain. The class argument is a
+    single joined part so the attribute chain stays unambiguous.
+    """
+    attrs: list[str] = []
+    node: ast.AST = expr
+    while isinstance(node, ast.Attribute):
+        attrs.append(node.attr)
+        node = node.value
+    if not attrs or not isinstance(node, ast.Call):
+        return None
+    if not (isinstance(node.func, ast.Name) and node.func.id == "super"):
+        return None
+    class_expr = ""
+    if node.args:
+        parts = dotted(node.args[0])
+        if parts:
+            class_expr = ".".join(parts)
+    return node, class_expr, attrs[::-1]
 
 
 def _is_main_guard(stmt: ast.If) -> bool:
@@ -123,11 +150,21 @@ class _BodyWalker(ast.NodeVisitor):
     visit_ImportFrom = visit_Import
 
     def visit_Call(self, node: ast.Call) -> None:
-        parts = dotted(node.func)
-        if parts:
-            self.add("call", parts, node.lineno)
+        sup = _super_chain(node.func)
+        if sup is not None:
+            call, class_expr, chain = sup
+            self.add("call", [SUPER_MARKER, class_expr, *chain], node.lineno)
+            # The super(...) arguments are still evaluated expressions.
+            for arg in call.args:
+                self.visit(arg)
+            for kw in call.keywords:
+                self.visit(kw.value)
         else:
-            self.visit(node.func)
+            parts = dotted(node.func)
+            if parts:
+                self.add("call", parts, node.lineno)
+            else:
+                self.visit(node.func)
         for arg in node.args:
             self.visit(arg)
         for kw in node.keywords:
@@ -139,6 +176,15 @@ class _BodyWalker(ast.NodeVisitor):
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if not isinstance(node.ctx, ast.Load):
+            return
+        sup = _super_chain(node)
+        if sup is not None:
+            call, class_expr, chain = sup
+            self.add("ref", [SUPER_MARKER, class_expr, *chain], node.lineno)
+            for arg in call.args:
+                self.visit(arg)
+            for kw in call.keywords:
+                self.visit(kw.value)
             return
         parts = dotted(node)
         if parts:
@@ -570,9 +616,72 @@ class _Resolver:
                 return found
         return None
 
+    def class_lineage(self, class_id: str) -> list[str]:
+        """Class followed by its bases, nearest first, depth-first."""
+        order: list[str] = []
+        seen: set[str] = set()
+
+        def visit(cid: str) -> None:
+            if cid in seen or cid not in self.classes:
+                return
+            seen.add(cid)
+            order.append(cid)
+            for base in self.class_bases(cid):
+                visit(base)
+
+        visit(class_id)
+        return order
+
+    def resolve_super(self, ref: Ref, parts: list[str]) -> tuple[str, str | None]:
+        if len(parts) < 3:
+            return "unknown", None
+        class_expr, chain = parts[1], parts[2:]
+
+        # A binding named `super` (local, def or import) shadows the builtin.
+        # While walking, also remember the nearest enclosing method's class,
+        # which is what zero-arg super() searches after.
+        scope = self.scopes.get(ref.scope)
+        passed_function = False
+        enclosing_id: str | None = None
+        while scope is not None:
+            if enclosing_id is None and scope.kind == "function" and scope.class_id:
+                enclosing_id = scope.class_id
+            if not (scope.kind == "class" and passed_function):
+                if "super" in scope.defs or "super" in scope.imports or "super" in scope.locals:
+                    return "unknown", None
+            if scope.kind == "function":
+                passed_function = True
+            scope = self.scopes.get(scope.parent) if scope.parent else None
+
+        explicit_id: str | None = None
+        if class_expr:
+            status, target = self.resolve_ref(
+                Ref(ref.src, "ref", tuple(class_expr.split(".")), ref.line, ref.scope)
+            )
+            if status == "exact" and target in self.classes:
+                explicit_id = target
+
+        # super(X, obj) searches after X; zero-arg super() after the
+        # enclosing class. Search that lineage nearest first.
+        start_id = explicit_id if explicit_id is not None else enclosing_id
+        candidates: list[str] | None = None
+        if explicit_id is not None and enclosing_id is not None:
+            lineage = self.class_lineage(enclosing_id)
+            if explicit_id in lineage:
+                candidates = lineage[lineage.index(explicit_id) + 1 :]
+        if candidates is None and start_id is not None:
+            candidates = self.class_lineage(start_id)[1:]
+        for cid in candidates or ():
+            member = self.classes[cid].members.get(chain[0])
+            if member:
+                return self.descend(member, chain[1:])
+        return "unknown", None
+
     def resolve_ref(self, ref: Ref) -> tuple[str, str | None]:
         parts = list(ref.parts)
         first = parts[0]
+        if first == SUPER_MARKER:
+            return self.resolve_super(ref, parts)
         scope = self.scopes.get(ref.scope)
         passed_function = False
         while scope is not None:

@@ -1,4 +1,5 @@
 import shutil
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -66,6 +67,80 @@ def test_edges(repo):
     assert ("samplepkg.core:Worker.prepare", "calls", "samplepkg.helpers:fmt") not in e
     assert ("samplepkg.core:mode", "references", "samplepkg.core:mode") not in e
     assert "os.getenv" in node(g, "samplepkg.core:mode")["external"]
+
+
+def test_super_calls(tmp_path):
+    pkg = tmp_path / "superpkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "helpers.py").write_text(
+        textwrap.dedent(
+            """
+            class GrandBase:
+                def grand(self):
+                    return 1
+
+
+            class Base(GrandBase):
+                def hello(self):
+                    return 1
+
+                def __init__(self):
+                    pass
+
+
+            class Other:
+                def hello(self):
+                    return 3
+            """
+        )
+    )
+    (pkg / "mod.py").write_text(
+        textwrap.dedent(
+            """
+            from superpkg.helpers import Base, Other
+
+
+            class LocalBase:
+                def hello(self):
+                    return 1
+
+
+            class LocalChild(LocalBase):
+                def hello(self):
+                    return super().hello()
+
+
+            class Child(Base, Other):
+                def hello(self):
+                    return super().hello()
+
+                def explicit(self):
+                    return super(Child, self).hello()
+
+                def grand(self):
+                    return super().grand()
+
+                def init(self):
+                    return super().__init__()
+
+                def missing(self):
+                    return super().nope()
+            """
+        )
+    )
+    _, g = build(tmp_path)
+    e = edges(g)
+    # Same-file parent from the issue example.
+    assert ("superpkg.mod:LocalChild.hello", "calls", "superpkg.mod:LocalBase.hello") in e
+    # Cross-file parent, nearest base first (Base before Other).
+    assert ("superpkg.mod:Child.hello", "calls", "superpkg.helpers:Base.hello") in e
+    assert ("superpkg.mod:Child.hello", "calls", "superpkg.helpers:Other.hello") not in e
+    assert ("superpkg.mod:Child.explicit", "calls", "superpkg.helpers:Base.hello") in e
+    # Through Base, which does not define grand itself.
+    assert ("superpkg.mod:Child.grand", "calls", "superpkg.helpers:GrandBase.grand") in e
+    assert ("superpkg.mod:Child.init", "calls", "superpkg.helpers:Base.__init__") in e
+    assert not any(src == "superpkg.mod:Child.missing" for src, _, _ in e)
 
 
 def test_missing_and_entrypoint(repo):
